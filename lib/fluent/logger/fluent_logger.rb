@@ -24,6 +24,8 @@ require 'logger'
 require 'json'
 require 'timeout'
 
+require_relative 'fork'
+
 module Fluent
   module Logger
     class EventTime
@@ -136,6 +138,7 @@ module Fluent
           @logger.error "Connection will be retried."
         end
 
+        Fork.register(self)
         at_exit { close }
       end
 
@@ -393,6 +396,17 @@ module Fluent
         else
           true
         end
+      end
+
+      def reset_after_fork
+        if @con
+          # Close the underlying IO, not the SSLSocket. Closing the SSLSocket also ends
+          # the TLS session that the parent still uses. Without TLS, IO#to_io returns the socket itself.
+          underlying_io = @con.to_io
+          underlying_io.close unless underlying_io.closed?
+        end
+        @con = nil
+        @pending = nil
       end
     end
   end

@@ -1,0 +1,145 @@
+require 'spec_helper'
+require 'socket'
+require 'timeout'
+require 'logger'
+require 'openssl'
+
+describe Fluent::Logger::FluentLogger, 'after fork' do
+  let(:host) { '127.0.0.1' }
+  let(:server) { TCPServer.new(host, 0) }
+  let(:accepted) { [] }
+
+  after do
+    @logger&.close
+    accepted.each(&:close)
+    server.close
+  end
+
+  def logger
+    @logger ||= Fluent::Logger::FluentLogger.new(nil, host: host, port: server.addr[1], logger: Logger.new(File::NULL))
+  end
+
+  def accept_connection
+    raise 'expected a new connection' unless IO.select([server], nil, nil, 5)
+
+    server.accept.tap { |socket| accepted << socket }
+  end
+
+  def expect_no_connection
+    expect(IO.select([server], nil, nil, 0.5)).to be_nil
+  end
+
+  def expect_ids(socket, expected)
+    Timeout.timeout(5) do
+      unpacker = MessagePack::Unpacker.new(socket)
+      ids = Array.new(expected.size) { unpacker.read[2].fetch('id') }
+      expect(ids).to eq(expected)
+    end
+  end
+
+  def fork_child(&block)
+    _, status = Process.wait2(Process.fork(&block))
+    expect(status).to be_success
+  end
+
+  def reset_until_post_fails(peer, id)
+    peer.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack('ii'))
+    peer.close
+    100.times { return unless logger.post('fork', { 'id' => id }) }
+    raise 'post kept succeeding after the reset'
+  end
+
+  it 'does not resend records buffered before the fork' do
+    logger.post('fork', { 'id' => 1 })
+    peer = accept_connection
+    expect_ids(peer, [1])
+    reset_until_post_fails(peer, 2)
+
+    fork_child { logger.post('fork', { 'id' => 3 }) }
+
+    expect_ids(accept_connection, [3])
+    logger.post('fork', { 'id' => 4 })
+    expect_ids(accept_connection, [2, 4])
+  end
+
+  it 'sends the child records on a new connection' do
+    logger.post('fork', { 'id' => 1 })
+    peer = accept_connection
+    expect_ids(peer, [1])
+
+    fork_child { logger.post('fork', { 'id' => 2 }) }
+
+    expect_ids(accept_connection, [2])
+  end
+
+  it 'does not send records buffered before the fork when the child exits' do
+    logger.post('fork', { 'id' => 1 })
+    peer = accept_connection
+    expect_ids(peer, [1])
+    reset_until_post_fails(peer, 2)
+
+    fork_child {}
+
+    expect_no_connection
+    logger.post('fork', { 'id' => 3 })
+    expect_ids(accept_connection, [2, 3])
+  end
+
+  it 'keeps the parent connection working after a child exits' do
+    logger.post('fork', { 'id' => 1 })
+    peer = accept_connection
+    expect_ids(peer, [1])
+
+    fork_child {}
+
+    expect(logger.post('fork', { 'id' => 2 })).to be true
+    expect_ids(peer, [2])
+    expect_no_connection
+  end
+
+  context 'over TLS' do
+    let(:tls_server) { OpenSSL::SSL::SSLServer.new(server, tls_context) }
+
+    def logger
+      @logger ||= Fluent::Logger::FluentLogger.new(nil, host: host, port: server.addr[1], tls_options: { insecure: true }, logger: Logger.new(File::NULL))
+    end
+
+    def tls_context
+      key = OpenSSL::PKey::EC.generate('prime256v1')
+      cert = OpenSSL::X509::Certificate.new
+      cert.version = 2
+      cert.serial = 1
+      cert.subject = cert.issuer = OpenSSL::X509::Name.parse('/CN=localhost')
+      cert.public_key = key
+      cert.not_before = Time.now
+      cert.not_after = Time.now + 3600
+      cert.sign(key, OpenSSL::Digest.new('SHA256'))
+
+      OpenSSL::SSL::SSLContext.new.tap do |context|
+        context.cert = cert
+        context.key = key
+      end
+    end
+
+    it 'keeps the parent TLS connection working after a child exits' do
+      tls = tls_server
+      accepting = Thread.new do
+        Timeout.timeout(5) { tls.accept.tap { |socket| accepted << socket } }
+      end
+      expect(logger.last_error).to be_nil
+      peer = Timeout.timeout(5) { accepting.value }
+      expect(logger.post('fork', { 'id' => 1 })).to be true
+      expect_ids(peer, [1])
+
+      fork_child {}
+
+      expect(logger.post('fork', { 'id' => 2 })).to be true
+      expect_ids(peer, [2])
+    ensure
+      if accepting
+        accepting.kill
+        accepting.join
+      end
+    end
+  end
+end
