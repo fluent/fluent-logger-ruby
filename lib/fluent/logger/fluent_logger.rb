@@ -243,9 +243,6 @@ module Fluent
 
       def to_msgpack(msg)
         @mon.synchronize {
-          # Discard a half-written object inherited across fork.
-          @packer.clear
-
           res = begin
                   @packer.pack(msg).to_s
                 rescue NoMethodError
@@ -410,6 +407,7 @@ module Fluent
         end
         @con = nil
         @pending = nil
+        @packer.clear
         @last_error.clear
         @connect_error_history.clear
         @logged_reconnect_error = false
