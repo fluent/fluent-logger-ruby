@@ -97,6 +97,19 @@ describe Fluent::Logger::FluentLogger, 'after fork' do
     expect_no_connection
   end
 
+  it 'does not send a partial msgpack object left in the packer at fork time' do
+    logger.post('fork', { 'id' => 1 })
+    peer = accept_connection
+    expect_ids(peer, [1])
+
+    # Simulates a fork that happens while another thread is still packing a record.
+    logger.instance_variable_get(:@packer).write_array_header(3)
+
+    fork_child { logger.post('fork', { 'id' => 2 }) }
+
+    expect_ids(accept_connection, [2])
+  end
+
   context 'over TLS' do
     let(:tls_server) { OpenSSL::SSL::SSLServer.new(server, tls_context) }
 
