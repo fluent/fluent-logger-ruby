@@ -183,35 +183,33 @@ describe Fluent::Logger::FluentLogger, 'after fork' do
       expect(logger.last_error).to equal(parent_error)
     end
 
-    it 'reconnects in a child without waiting for the parent backoff' do
+    it 'keeps the parent backoff in a child' do
       expect(logger.last_error).to be_a(Errno::ECONNREFUSED)
 
-      TCPServer.open(host, port) do |restarted_server|
-        fork_child { Process.exit!(logger.post('fork', { 'id' => 1 })) }
+      TCPServer.open(host, port) do
+        fork_child do
+          expect(logger.post('fork', { 'id' => 1 })).to be false
 
-        raise 'expected a new connection' unless IO.select([restarted_server], nil, nil, 5)
+          Timecop.freeze(Time.now + 1)
 
-        peer = restarted_server.accept
-        accepted << peer
-        expect_ids(peer, [1])
-        expect(logger.post('fork', { 'id' => 2 })).to be false
-        expect(IO.select([restarted_server], nil, nil, 0.5)).to be_nil
+          expect(logger.post('fork', { 'id' => 2 })).to be true
+        end
       end
     end
 
-    it 'logs reconnect errors in a child even if the parent already logged one' do
+    it 'keeps reconnect error logging suppressed in a child' do
       expect(logger.last_error).to be_a(Errno::ECONNREFUSED)
-      parent_log = log_output.string.dup
-      expect(parent_log).to include("Can't connect")
+      expect(log_output.string).to include("Can't connect")
 
       fork_child do
         log_output.truncate(0)
         log_output.rewind
-        logger.post('fork', { 'id' => 1 })
-        Process.exit!(log_output.string.include?("Can't connect"))
-      end
+        Timecop.freeze(Time.now + 1)
 
-      expect(log_output.string).to eq(parent_log)
+        expect(logger.post('fork', { 'id' => 1 })).to be false
+        expect(logger.last_error).to be_a(Errno::ECONNREFUSED)
+        expect(log_output.string).not_to include("Can't connect")
+      end
     end
   end
 

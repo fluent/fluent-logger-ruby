@@ -409,8 +409,6 @@ module Fluent
         @pending = nil
         @packer.clear
         @last_error.clear
-        @connect_error_history.clear
-        @logged_reconnect_error = false
       end
     end
   end
