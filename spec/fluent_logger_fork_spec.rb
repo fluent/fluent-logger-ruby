@@ -3,10 +3,14 @@ require 'socket'
 require 'timeout'
 require 'logger'
 require 'openssl'
+require 'stringio'
 
 describe Fluent::Logger::FluentLogger, 'after fork' do
   let(:host) { '127.0.0.1' }
   let(:server) { TCPServer.new(host, 0) }
+  let(:port) { server.addr[1] }
+  let(:log_output) { File::NULL }
+  let(:logger_options) { {} }
   let(:accepted) { [] }
 
   after do
@@ -16,7 +20,7 @@ describe Fluent::Logger::FluentLogger, 'after fork' do
   end
 
   def logger
-    @logger ||= Fluent::Logger::FluentLogger.new(nil, host: host, port: server.addr[1], logger: Logger.new(File::NULL))
+    @logger ||= Fluent::Logger::FluentLogger.new(nil, host: host, port: port, logger: Logger.new(log_output), **logger_options)
   end
 
   def accept_connection
@@ -161,12 +165,59 @@ describe Fluent::Logger::FluentLogger, 'after fork' do
     expect_ids(accept_connection, [2, 3])
   end
 
+  context 'when the parent cannot connect' do
+    let(:log_output) { StringIO.new }
+    let(:port) { TCPServer.open(host, 0) { |s| s.addr[1] } } # immediately closed port
+    let(:logger_options) { { log_reconnect_error_threshold: 1 } }
+
+    before do
+      Timecop.freeze # for reconnection with Time.now
+    end
+
+    it 'does not inherit the parent error in a child' do
+      expect(logger.last_error).to be_a(Errno::ECONNREFUSED)
+      parent_error = logger.last_error
+
+      fork_child { Process.exit!(logger.last_error.nil?) }
+
+      expect(logger.last_error).to equal(parent_error)
+    end
+
+    it 'reconnects in a child without waiting for the parent backoff' do
+      expect(logger.last_error).to be_a(Errno::ECONNREFUSED)
+
+      TCPServer.open(host, port) do |restarted_server|
+        fork_child { Process.exit!(logger.post('fork', { 'id' => 1 })) }
+
+        raise 'expected a new connection' unless IO.select([restarted_server], nil, nil, 5)
+
+        peer = restarted_server.accept
+        accepted << peer
+        expect_ids(peer, [1])
+        expect(logger.post('fork', { 'id' => 2 })).to be false
+        expect(IO.select([restarted_server], nil, nil, 0.5)).to be_nil
+      end
+    end
+
+    it 'logs reconnect errors in a child even if the parent already logged one' do
+      expect(logger.last_error).to be_a(Errno::ECONNREFUSED)
+      parent_log = log_output.string.dup
+      expect(parent_log).to include("Can't connect")
+
+      fork_child do
+        log_output.truncate(0)
+        log_output.rewind
+        logger.post('fork', { 'id' => 1 })
+        Process.exit!(log_output.string.include?("Can't connect"))
+      end
+
+      expect(log_output.string).to eq(parent_log)
+    end
+  end
+
   context 'over TLS' do
     let(:tls_server) { OpenSSL::SSL::SSLServer.new(server, tls_context) }
-
-    def logger
-      @logger ||= Fluent::Logger::FluentLogger.new(nil, host: host, port: server.addr[1], tls_options: { insecure: true }, logger: Logger.new(File::NULL))
-    end
+    let(:logger_options) { { tls_options: { insecure: true } } }
 
     def tls_context
       key = OpenSSL::PKey::EC.generate('prime256v1')

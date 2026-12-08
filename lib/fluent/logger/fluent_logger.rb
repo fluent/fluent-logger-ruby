@@ -410,6 +410,9 @@ module Fluent
         end
         @con = nil
         @pending = nil
+        @last_error.clear
+        @connect_error_history.clear
+        @logged_reconnect_error = false
       end
     end
   end
