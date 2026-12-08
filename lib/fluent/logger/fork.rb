@@ -14,7 +14,7 @@ module Fluent
           INSTANCES.each_key { |logger| logger.__send__(:reset_after_fork) }
         end
 
-        module ForkTracker
+        module Hook
           def _fork
             pid = super
             Fork.after_fork if pid == 0
@@ -22,7 +22,7 @@ module Fluent
           end
         end
 
-        Process.singleton_class.prepend(ForkTracker)
+        Process.singleton_class.prepend(Hook)
       else
         def self.register(_logger)
           # no-op
