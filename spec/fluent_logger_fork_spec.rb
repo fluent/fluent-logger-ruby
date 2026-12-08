@@ -125,6 +125,29 @@ describe Fluent::Logger::FluentLogger, 'after fork' do
     expect_ids(accept_connection, [2])
   end
 
+  it 'preserves the record when forking during serialization' do
+    logger # create first
+    peer = accept_connection
+    parent_pid = Process.pid
+    child_pid = nil
+    value = Object.new
+    value.define_singleton_method(:to_msgpack) do |packer|
+      packer.write(2)
+      child_pid = Process.fork
+      packer
+    end
+
+    result = logger.post('fork', { 'id' => value })
+    Process.exit!(result) if Process.pid != parent_pid # exit the child process
+
+    _, status = Process.wait2(child_pid)
+    expect(status).to be_success
+    expect(result).to be true
+
+    expect_ids(peer, [2])
+    expect_ids(accept_connection, [2])
+  end
+
   it 'posts successfully in a child forked after the server resets the connection' do
     logger.post('fork', { 'id' => 1 })
     peer = accept_connection

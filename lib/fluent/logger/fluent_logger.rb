@@ -407,7 +407,7 @@ module Fluent
         end
         @con = nil
         @pending = nil
-        @packer.clear
+        @packer = @factory.packer
         @last_error.clear
       end
     end
