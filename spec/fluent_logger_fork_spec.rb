@@ -42,11 +42,97 @@ describe Fluent::Logger::FluentLogger, 'after fork' do
     expect(status).to be_success
   end
 
-  def reset_until_post_fails(peer, id)
+  def reset_connection(peer)
     peer.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack('ii'))
     peer.close
+  end
+
+  def reset_until_post_fails(peer, id)
+    reset_connection(peer)
     100.times { return unless logger.post('fork', { 'id' => id }) }
     raise 'post kept succeeding after the reset'
+  end
+
+  it 'sends records from a child on a new connection' do
+    logger.post('fork', { 'id' => 1 })
+    peer = accept_connection
+    expect_ids(peer, [1])
+
+    fork_child { logger.post('fork', { 'id' => 2 }) }
+
+    expect_ids(accept_connection, [2])
+  end
+
+  it 'keeps the parent connection working after a child exits' do
+    logger.post('fork', { 'id' => 1 })
+    peer = accept_connection
+    expect_ids(peer, [1])
+
+    fork_child {}
+
+    expect(logger.post('fork', { 'id' => 2 })).to be true
+    expect_ids(peer, [2])
+    expect_no_connection
+  end
+
+  it 'closes the inherited socket in a child so that the parent close reaches the server' do
+    logger.post('fork', { 'id' => 1 })
+    peer = accept_connection
+    expect_ids(peer, [1])
+
+    # Holding the IO here keeps GC from closing it, so only an explicit close in the child can close it.
+    inherited_io = logger.instance_variable_get(:@con)
+
+    report_reader, report_writer = IO.pipe
+    release_reader, release_writer = IO.pipe
+    pid = Process.fork do
+      report_reader.close
+      release_writer.close
+      report_writer.write(inherited_io.closed? ? 'closed' : 'open')
+      report_writer.close
+      # Keep the child running. Its exit would also close its copy of the socket and hide a missing close.
+      release_reader.read
+      Process.exit!(true)
+    end
+    report_writer.close
+    release_reader.close
+
+    begin
+      expect(report_reader.read).to eq('closed')
+      logger.close
+      expect(Timeout.timeout(5) { peer.read }).to eq('')
+    ensure
+      release_writer.close
+      Process.wait(pid)
+      report_reader.close
+    end
+  end
+
+  it 'does not send a partial msgpack object left in the packer before the fork' do
+    logger.post('fork', { 'id' => 1 })
+    peer = accept_connection
+    expect_ids(peer, [1])
+
+    # Simulates a fork that happens while another thread is still packing a record.
+    logger.instance_variable_get(:@packer).write_array_header(3)
+
+    fork_child { logger.post('fork', { 'id' => 2 }) }
+
+    expect_ids(accept_connection, [2])
+  end
+
+  it 'posts successfully in a child forked after the server resets the connection' do
+    logger.post('fork', { 'id' => 1 })
+    peer = accept_connection
+    expect_ids(peer, [1])
+    reset_connection(peer)
+
+    # Wait until the reset reaches the parent's socket, so that the fork happens after it.
+    expect(IO.select([logger.instance_variable_get(:@con)], nil, nil, 5)).not_to be_nil
+
+    fork_child { Process.exit!(logger.post('fork', { 'id' => 2 })) }
+
+    expect_ids(accept_connection, [2])
   end
 
   it 'does not resend records buffered before the fork' do
@@ -62,17 +148,7 @@ describe Fluent::Logger::FluentLogger, 'after fork' do
     expect_ids(accept_connection, [2, 4])
   end
 
-  it 'sends the child records on a new connection' do
-    logger.post('fork', { 'id' => 1 })
-    peer = accept_connection
-    expect_ids(peer, [1])
-
-    fork_child { logger.post('fork', { 'id' => 2 }) }
-
-    expect_ids(accept_connection, [2])
-  end
-
-  it 'does not send records buffered before the fork when the child exits' do
+  it 'does not send records buffered before the fork when a child exits' do
     logger.post('fork', { 'id' => 1 })
     peer = accept_connection
     expect_ids(peer, [1])
@@ -83,31 +159,6 @@ describe Fluent::Logger::FluentLogger, 'after fork' do
     expect_no_connection
     logger.post('fork', { 'id' => 3 })
     expect_ids(accept_connection, [2, 3])
-  end
-
-  it 'keeps the parent connection working after a child exits' do
-    logger.post('fork', { 'id' => 1 })
-    peer = accept_connection
-    expect_ids(peer, [1])
-
-    fork_child {}
-
-    expect(logger.post('fork', { 'id' => 2 })).to be true
-    expect_ids(peer, [2])
-    expect_no_connection
-  end
-
-  it 'does not send a partial msgpack object left in the packer at fork time' do
-    logger.post('fork', { 'id' => 1 })
-    peer = accept_connection
-    expect_ids(peer, [1])
-
-    # Simulates a fork that happens while another thread is still packing a record.
-    logger.instance_variable_get(:@packer).write_array_header(3)
-
-    fork_child { logger.post('fork', { 'id' => 2 }) }
-
-    expect_ids(accept_connection, [2])
   end
 
   context 'over TLS' do
