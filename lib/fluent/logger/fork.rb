@@ -11,7 +11,7 @@ module Fluent
         end
 
         def self.after_fork
-          INSTANCES.each_key { |logger| logger.send(:reset_after_fork) }
+          INSTANCES.each_key { |logger| logger.__send__(:reset_after_fork) }
         end
 
         module ForkTracker
