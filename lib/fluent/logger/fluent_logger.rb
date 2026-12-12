@@ -24,6 +24,8 @@ require 'logger'
 require 'json'
 require 'timeout'
 
+require_relative 'fork'
+
 module Fluent
   module Logger
     class EventTime
@@ -103,6 +105,7 @@ module Fluent
         @packer = @factory.packer
 
         @mon = Monitor.new
+        @owner_pid = Process.pid
         @pending = nil
         @connect_error_history = []
 
@@ -136,6 +139,7 @@ module Fluent
           @logger.error "Connection will be retried."
         end
 
+        Fork.register(self)
         at_exit { close }
       end
 
@@ -157,6 +161,7 @@ module Fluent
 
       def close
         @mon.synchronize {
+          reset_if_forked
           if @pending
             begin
               send_data(@pending)
@@ -240,6 +245,7 @@ module Fluent
 
       def to_msgpack(msg)
         @mon.synchronize {
+          reset_if_forked
           res = begin
                   @packer.pack(msg).to_s
                 rescue NoMethodError
@@ -272,6 +278,9 @@ module Fluent
         end
 
         @mon.synchronize {
+          # The process may have forked during packing. Reset inherited state before
+          # adding this record to the buffer so the child cannot resend the parent's records.
+          reset_if_forked
           if @pending
             @pending << data
           else
@@ -392,6 +401,53 @@ module Fluent
           @wait_writeable
         else
           true
+        end
+      end
+
+      def close_inherited_connection(connection)
+        return unless connection
+
+        # Close the underlying IO, not the SSLSocket. Closing the SSLSocket also ends
+        # the TLS session that the parent still uses. Without TLS, IO#to_io returns the socket itself.
+        underlying_io = connection.to_io
+        underlying_io.close unless underlying_io.closed?
+      end
+
+      # Call immediately after acquiring @mon, before packing or flushing, so a forked child
+      # cannot mix its records with inherited packer bytes or send the parent's buffer.
+      def reset_if_forked
+        pid = Process.pid
+        return if @owner_pid == pid
+
+        # Process.daemon doesn't call the Process._fork hook, so the logger state is preserved.
+        if Fork.in_fork_hook_child?
+          close_inherited_connection(@con)
+          @con = nil
+          @pending = nil
+          @packer = @factory.packer
+          @last_error.clear
+        end
+
+        @owner_pid = pid
+      end
+
+      def reset_after_fork
+        # Capture the connection before checking ownership so cleanup cannot close
+        # a new connection opened by a child post in between.
+        connection = @con
+        return if @owner_pid == Process.pid
+
+        # Close the inherited connection even if the monitor is busy.
+        # Otherwise an unused logger in the child could keep the parent's connection open.
+        close_inherited_connection(connection) if Fork.in_fork_hook_child?
+
+        # Don't wait in the Process._fork hook: #post and #close reset the logger state while holding @mon.
+        return unless @mon.try_enter
+
+        begin
+          reset_if_forked
+        ensure
+          @mon.exit
         end
       end
     end

@@ -264,6 +264,25 @@ describe Fluent::Logger::FluentLogger do
 
         fluentd.wait_transfer # ensure the fluentd accepted the connection
       }
+
+      it ('nested post from to_msgpack') {
+        inner_logger = logger
+        inner_result = nil
+        value = Object.new
+        value.define_singleton_method(:to_msgpack) do |packer|
+          packer.write('foo')
+          inner_result = inner_logger.post('inner', { 'inner' => 'bar' })
+          packer
+        end
+
+        expect(logger.post('outer', { 'value' => value })).to be true
+        expect(inner_result).to be true
+        fluentd.wait_transfer
+        expect(fluentd.queue).to eq([
+          ['logger-test.outer', { 'value' => 'foo' }],
+          ['logger-test.inner', { 'inner' => 'bar' }]
+        ])
+      }
     end
 
     context "initializer" do

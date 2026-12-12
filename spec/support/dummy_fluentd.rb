@@ -4,6 +4,9 @@ require 'socket'
 require 'plugin/out_test'
 require 'stringio'
 
+# fluent/test loads test-unit, but RSpec handles test execution.
+Test::Unit::AutoRunner.need_auto_run = false
+
 class DummyFluentd
   def initialize
     output.emits.clear rescue nil
