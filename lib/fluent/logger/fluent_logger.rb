@@ -318,8 +318,10 @@ module Fluent
           send_data_nonblock(data)
         else
           _, ws = IO.select([], [@con])
-          Thread.handle_interrupt(::Timeout::Error => :never) do
-            # block timeout error during IO#write
+          interrupts = { ::Timeout::Error => :never }
+          interrupts[::Timeout::ExitException] = :never if defined?(::Timeout::ExitException)
+          Thread.handle_interrupt(interrupts) do
+            # block timeout errors during IO#write
             ws.first.write(data)
           end
         end

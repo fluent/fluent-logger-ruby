@@ -475,6 +475,45 @@ describe Fluent::Logger::FluentLogger do
     end
   end
 
+  context 'when a post is interrupted by Timeout.timeout during a blocking write' do
+    it 'keeps the stream valid' do
+      server = TCPServer.new('127.0.0.1', 0)
+      received = +''.b
+      reader = Thread.new do
+        sock = server.accept
+        sleep 0.4
+        loop { received << sock.readpartial(65536) }
+      rescue EOFError
+      end
+
+      logger = Fluent::Logger::FluentLogger.new(
+        nil,
+        host: '127.0.0.1',
+        port: server.addr[1],
+        logger: ::Logger.new(StringIO.new)
+      )
+      logger.instance_variable_get(:@con).setsockopt(Socket::SOL_SOCKET, Socket::SO_SNDBUF, 4096)
+      big = {'data' => 'x' * 1_000_000}
+      small = {'n' => 1}
+
+      expect {
+        Timeout.timeout(0.2) { logger.post('big', big) }
+      }.to raise_error(Timeout::Error)
+      expect(logger.post('small', small)).to be true
+      logger.close
+      reader.join
+
+      objects = []
+      MessagePack::Unpacker.new.feed_each(received) { |obj| objects << obj }
+      records = objects.select { |obj| obj.is_a?(Array) }
+      expect(objects.size).to eq(records.size)
+      expect(records.map(&:first)).to eq(['big', 'big', 'small'])
+      expect(records.map(&:last)).to eq([big, big, small])
+    ensure
+      server&.close
+    end
+  end
+
   it ('support timeout') {
     Timeout::timeout(5) do
       # Use invalid IP address to make sure that the connection will timeout.
