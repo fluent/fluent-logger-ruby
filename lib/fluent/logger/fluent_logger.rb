@@ -318,11 +318,21 @@ module Fluent
           send_data_nonblock(data)
         else
           _, ws = IO.select([], [@con])
-          interrupts = { ::Timeout::Error => :never }
-          interrupts[::Timeout::ExitException] = :never if defined?(::Timeout::ExitException)
-          Thread.handle_interrupt(interrupts) do
-            # block timeout errors during IO#write
-            ws.first.write(data)
+          Thread.handle_interrupt(::Timeout::Error => :never) do
+            # block timeout error during IO#write
+            begin
+              ws.first.write(data)
+            rescue Exception
+              # The write may have stopped in the middle of a record. Drop the
+              # connection so that Fluentd discards the partial record. Close the
+              # raw socket, because SSLSocket#close would flush the rest and block.
+              con, @con = @con, nil
+              begin
+                con.to_io.close
+              rescue IOError, SystemCallError
+              end
+              raise
+            end
           end
         end
         #while true
