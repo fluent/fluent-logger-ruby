@@ -8,6 +8,7 @@ require 'stringio'
 require 'fluent/logger/fluent_logger/cui'
 require 'timeout'
 require 'pathname'
+require 'tmpdir'
 
 begin
   require 'active_support/json'
@@ -491,6 +492,116 @@ describe Fluent::Logger::FluentLogger do
         expect(fluentd.queue.last).to eq ['logger-test.tag', {'a' => 'b'}]
         expect(fluentd.output.emits.first[1]).to be_a_kind_of(Fluent::EventTime)
       }
+    end
+  end
+
+  context 'when Timeout.timeout interrupts a blocking write', if: defined?(Timeout::ExitException) do
+    def assert_interrupted_write_retries(server, logger, first)
+      logger.instance_variable_get(:@con).to_io.setsockopt(Socket::SOL_SOCKET, Socket::SO_SNDBUF, 4096)
+      big = {'data' => 'x' * 1_000_000}
+      small = {'n' => 1}
+
+      # Nothing reads the first connection yet, so the write blocks.
+      poster = Thread.new do
+        Timeout.timeout(0.2) { logger.post('big', big) }
+      rescue Timeout::Error => e
+        e
+      end
+      expect(poster.join(2)&.value).to be_a(Timeout::Error)
+
+      read_all = lambda do |sock|
+        data = +''.b
+        begin
+          loop { data << sock.readpartial(65536) }
+        rescue EOFError, OpenSSL::SSL::SSLError
+        end
+        data
+      end
+      first_reader = Thread.new { read_all.call(first) }
+      second_accepter = Thread.new do
+        sock = server.accept
+        begin
+          read_all.call(sock)
+        ensure
+          sock.close
+        end
+      end
+      expect(logger.post('small', small)).to be true
+      logger.close
+      partial = first_reader.join(2)&.value
+      retried = second_accepter.join(2)&.value
+
+      expect(partial).not_to be_empty
+      expect(MessagePack::Unpacker.new.feed_each(partial).count).to eq(0)
+      records = MessagePack::Unpacker.new.feed_each(retried.to_s).to_a
+      expect(records.map { |tag, _time, record| [tag, record] }).to eq([['big', big], ['small', small]])
+    ensure
+      poster&.kill
+      first_reader&.kill
+      second_accepter&.kill
+      first&.close
+      server&.close
+    end
+
+    it 'stops the post and sends the record again on a new connection' do
+      server = TCPServer.new('127.0.0.1', 0)
+      accepter = Thread.new { server.accept }
+      logger = Fluent::Logger::FluentLogger.new(
+        nil,
+        host: '127.0.0.1',
+        port: server.addr[1],
+        logger: ::Logger.new(StringIO.new)
+      )
+      assert_interrupted_write_retries(server, logger, accepter.value)
+    ensure
+      accepter&.kill
+    end
+
+    it 'stops the post and sends the record again over TLS' do
+      key = OpenSSL::PKey::RSA.new(2048)
+      cert = OpenSSL::X509::Certificate.new
+      cert.version = 2
+      cert.serial = 1
+      cert.subject = OpenSSL::X509::Name.parse('/CN=127.0.0.1')
+      cert.issuer = cert.subject
+      cert.public_key = key.public_key
+      cert.not_before = Time.now - 60
+      cert.not_after = Time.now + 3600
+      cert.sign(key, OpenSSL::Digest::SHA256.new)
+      context = OpenSSL::SSL::SSLContext.new
+      context.cert = cert
+      context.key = key
+      tcp = TCPServer.new('127.0.0.1', 0)
+      server = OpenSSL::SSL::SSLServer.new(tcp, context)
+      accepter = Thread.new { server.accept }
+      logger = Fluent::Logger::FluentLogger.new(
+        nil,
+        host: '127.0.0.1',
+        port: tcp.addr[1],
+        tls_options: {:insecure => true},
+        logger: ::Logger.new(StringIO.new)
+      )
+      assert_interrupted_write_retries(server, logger, accepter.value)
+    ensure
+      accepter&.kill
+      tcp&.close unless tcp&.closed?
+    end
+
+    it 'stops the post and sends the record again over a UNIX socket' do
+      path = File.join(Dir.tmpdir, "fluent-logger-timeout-#{Process.pid}.sock")
+      File.unlink(path) if File.exist?(path)
+      server = UNIXServer.new(path)
+      accepter = Thread.new { server.accept }
+      logger = Fluent::Logger::FluentLogger.new(
+        nil,
+        socket_path: path,
+        logger: ::Logger.new(StringIO.new)
+      )
+      assert_interrupted_write_retries(server, logger, accepter.value)
+    ensure
+      accepter&.kill
+      server&.close unless server&.closed?
+      File.unlink(path) if path && File.exist?(path)
     end
   end
 

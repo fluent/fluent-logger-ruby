@@ -329,7 +329,19 @@ module Fluent
           _, ws = IO.select([], [@con])
           Thread.handle_interrupt(::Timeout::Error => :never) do
             # block timeout error during IO#write
-            ws.first.write(data)
+            begin
+              ws.first.write(data)
+            rescue Exception
+              # The write may have stopped in the middle of a record. Drop the
+              # connection so that Fluentd discards the partial record. Close the
+              # raw socket, because SSLSocket#close would flush the rest and block.
+              con, @con = @con, nil
+              begin
+                con.to_io.close
+              rescue IOError, SystemCallError
+              end
+              raise
+            end
           end
         end
         #while true
