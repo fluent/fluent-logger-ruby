@@ -71,6 +71,31 @@ describe Fluent::Logger::FluentLogger, 'after fork' do
     expect_ids(accept_connection, [2])
   end
 
+  it 'reconnects in a child after its first reset, when the parent has seen a reset before the fork' do
+    logger.post('fork', { 'id' => 1 })
+    reset_connection(accept_connection)
+    sleep 0.1
+    expect(logger.post('fork', { 'id' => 2 })).to be true
+    expect_ids(accept_connection, [2])
+
+    release_reader, release_writer = IO.pipe
+    pid = Process.fork do
+      release_writer.close
+      first = logger.post('fork', { 'id' => 3 })
+      release_reader.read
+      Process.exit!(first && logger.post('fork', { 'id' => 4 }))
+    end
+    release_reader.close
+    peer = accept_connection
+    expect_ids(peer, [3])
+    reset_connection(peer)
+    sleep 0.1
+    release_writer.close
+
+    expect(Process.wait2(pid).last).to be_success
+    expect_ids(accept_connection, [4])
+  end
+
   it 'keeps the parent connection working after a child exits' do
     logger.post('fork', { 'id' => 1 })
     peer = accept_connection

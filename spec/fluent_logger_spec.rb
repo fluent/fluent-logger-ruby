@@ -610,7 +610,7 @@ describe Fluent::Logger::FluentLogger do
   end
 
   context 'when the server has closed the connection' do
-    def expect_no_record_lost(server, raw_server: server, reset: false, **options)
+    def expect_no_record_lost(server, raw_server: server, reset: false, close_notify: true, **options)
       accepter = Thread.new { server.accept }
       logger = Fluent::Logger::FluentLogger.new(
         nil,
@@ -623,7 +623,7 @@ describe Fluent::Logger::FluentLogger do
       expect(logger.post('tag', {'n' => 1})).to be true
       first.readpartial(1024)
       first.to_io.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack('ii')) if reset
-      first.close
+      close_notify ? first.close : first.to_io.close
       sleep 0.1
 
       reader = Thread.new do
@@ -660,6 +660,58 @@ describe Fluent::Logger::FluentLogger do
         tcp = TCPServer.new('127.0.0.1', 0)
         expect_no_record_lost(tls_server(tcp), raw_server: tcp, tls_options: {:insecure => true}, use_nonblock: use_nonblock)
       end
+
+      it "sends the next post on a new connection over TLS without close_notify (use_nonblock: #{use_nonblock})" do
+        tcp = TCPServer.new('127.0.0.1', 0)
+        expect_no_record_lost(tls_server(tcp), raw_server: tcp, close_notify: false, tls_options: {:insecure => true}, use_nonblock: use_nonblock)
+      end
+    end
+
+    it 'reports the error when the server resets every connection' do
+      server = TCPServer.new('127.0.0.1', 0)
+      logger = Fluent::Logger::FluentLogger.new(
+        nil,
+        host: '127.0.0.1',
+        port: server.addr[1],
+        logger: ::Logger.new(StringIO.new)
+      )
+      failed = 3.times.any? do |n|
+        sock = server.accept
+        sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack('ii'))
+        sock.close
+        sleep 0.1
+        !logger.post('tag', {'n' => n})
+      end
+
+      expect(failed).to be true
+      expect(logger.last_error).to be_a(SystemCallError)
+      expect(logger.pending_bytesize).to be > 0
+    ensure
+      logger&.close
+      server&.close
+    end
+
+    it 'does not report an error when the server closes every connection after a record' do
+      server = TCPServer.new('127.0.0.1', 0)
+      logger = Fluent::Logger::FluentLogger.new(
+        nil,
+        host: '127.0.0.1',
+        port: server.addr[1],
+        logger: ::Logger.new(StringIO.new)
+      )
+      records = 5.times.map do |n|
+        expect(logger.post('tag', {'n' => n})).to be true
+        sock = server.accept
+        record = MessagePack.unpack(sock.readpartial(1024)).last
+        sock.close
+        sleep 0.1
+        record
+      end
+
+      expect(records).to eq(Array.new(5) { |n| {'n' => n} })
+    ensure
+      logger&.close
+      server&.close
     end
 
     it 'keeps the record when the server is gone' do
@@ -679,6 +731,28 @@ describe Fluent::Logger::FluentLogger do
       expect(logger.last_error).to be_a(Errno::ECONNREFUSED)
       logger.close
       expect(MessagePack.unpack(@unsent).last).to eq({'n' => 1})
+    end
+
+    it 'does not wait for the end of the data when the server never stops sending' do
+      logger = Fluent::Logger::FluentLogger.new(
+        nil,
+        host: '127.0.0.1',
+        port: fluentd.port,
+        logger: ::Logger.new(StringIO.new)
+      )
+      endless = Object.new
+      reads = 0
+      endless.define_singleton_method(:read_nonblock) do |size, exception:|
+        raise 'too many reads' if (reads += 1) > 1000
+        'x' * size
+      end
+      logger.instance_variable_get(:@con)&.close
+      logger.instance_variable_set(:@con, endless)
+
+      expect(logger.send(:connection_lost?)).to be false
+    ensure
+      logger&.instance_variable_set(:@con, nil)
+      logger&.close
     end
 
     it 'keeps the connection when the server sends data' do

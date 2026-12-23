@@ -108,6 +108,7 @@ module Fluent
         @owner_pid = Process.pid
         @pending = nil
         @connect_error_history = []
+        @connection_failed = false
 
         @limit = options[:buffer_limit] || BUFFER_LIMIT
         @log_reconnect_error_threshold = options[:log_reconnect_error_threshold] || RECONNECT_WAIT_MAX_COUNT
@@ -360,13 +361,19 @@ module Fluent
       # the data is lost. So look for the end of the stream before each write.
       # Fluentd does not send anything here, other data is ignored.
       def connection_lost?
-        loop do
+        # The limit is for a peer that never stops sending.
+        64.times do
           data = @con.read_nonblock(1024, exception: false)
-          return true if data.nil?
-          return false if data.is_a?(Symbol) # :wait_readable or :wait_writable
+          next if data.is_a?(String)
+          @connection_failed = false
+          return data.nil? # otherwise :wait_readable or :wait_writable
         end
+        false
       rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
-        true
+        # The new connection failed as well, for example because the server rejects
+        # this client. Fail the post, or every record is lost without an error.
+        raise if @connection_failed
+        @connection_failed = true
       end
 
       def discard_connection
@@ -456,6 +463,7 @@ module Fluent
           @pending = nil
           @packer = @factory.packer
           @last_error.clear
+          @connection_failed = false
         end
 
         @owner_pid = pid
