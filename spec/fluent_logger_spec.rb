@@ -48,6 +48,23 @@ describe Fluent::Logger::FluentLogger do
     @logger_io
   }
 
+  def tls_server(tcp)
+    key = OpenSSL::PKey::RSA.new(2048)
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = 1
+    cert.subject = OpenSSL::X509::Name.parse('/CN=127.0.0.1')
+    cert.issuer = cert.subject
+    cert.public_key = key.public_key
+    cert.not_before = Time.now - 60
+    cert.not_after = Time.now + 3600
+    cert.sign(key, OpenSSL::Digest::SHA256.new)
+    context = OpenSSL::SSL::SSLContext.new
+    context.cert = cert
+    context.key = key
+    OpenSSL::SSL::SSLServer.new(tcp, context)
+  end
+
   context "running fluentd" do
     before(:all) do
       @serverengine = DummyServerengine.new
@@ -558,21 +575,8 @@ describe Fluent::Logger::FluentLogger do
     end
 
     it 'stops the post and sends the record again over TLS' do
-      key = OpenSSL::PKey::RSA.new(2048)
-      cert = OpenSSL::X509::Certificate.new
-      cert.version = 2
-      cert.serial = 1
-      cert.subject = OpenSSL::X509::Name.parse('/CN=127.0.0.1')
-      cert.issuer = cert.subject
-      cert.public_key = key.public_key
-      cert.not_before = Time.now - 60
-      cert.not_after = Time.now + 3600
-      cert.sign(key, OpenSSL::Digest::SHA256.new)
-      context = OpenSSL::SSL::SSLContext.new
-      context.cert = cert
-      context.key = key
       tcp = TCPServer.new('127.0.0.1', 0)
-      server = OpenSSL::SSL::SSLServer.new(tcp, context)
+      server = tls_server(tcp)
       accepter = Thread.new { server.accept }
       logger = Fluent::Logger::FluentLogger.new(
         nil,
@@ -602,6 +606,99 @@ describe Fluent::Logger::FluentLogger do
       accepter&.kill
       server&.close unless server&.closed?
       File.unlink(path) if path && File.exist?(path)
+    end
+  end
+
+  context 'when the server has closed the connection' do
+    def expect_no_record_lost(server, raw_server: server, reset: false, **options)
+      accepter = Thread.new { server.accept }
+      logger = Fluent::Logger::FluentLogger.new(
+        nil,
+        host: '127.0.0.1',
+        port: raw_server.addr[1],
+        logger: ::Logger.new(StringIO.new),
+        **options
+      )
+      first = accepter.value
+      expect(logger.post('tag', {'n' => 1})).to be true
+      first.readpartial(1024)
+      first.to_io.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack('ii')) if reset
+      first.close
+      sleep 0.1
+
+      reader = Thread.new do
+        sock = server.accept
+        data = +''.b
+        begin
+          loop { data << sock.readpartial(1024) }
+        rescue EOFError
+        end
+        data
+      end
+      results = [2, 3].map { |n| logger.post('tag', {'n' => n}) }
+      logger.close
+
+      expect(results).to eq([true, true])
+      records = MessagePack::Unpacker.new.feed_each(reader.join(2)&.value.to_s).to_a
+      expect(records.map(&:last)).to eq([{'n' => 2}, {'n' => 3}])
+    ensure
+      accepter&.kill
+      reader&.kill
+      raw_server.close
+    end
+
+    [false, true].each do |use_nonblock|
+      it "sends the next post on a new connection (use_nonblock: #{use_nonblock})" do
+        expect_no_record_lost(TCPServer.new('127.0.0.1', 0), use_nonblock: use_nonblock)
+      end
+
+      it "sends the next post on a new connection after a reset (use_nonblock: #{use_nonblock})" do
+        expect_no_record_lost(TCPServer.new('127.0.0.1', 0), reset: true, use_nonblock: use_nonblock)
+      end
+
+      it "sends the next post on a new connection over TLS (use_nonblock: #{use_nonblock})" do
+        tcp = TCPServer.new('127.0.0.1', 0)
+        expect_no_record_lost(tls_server(tcp), raw_server: tcp, tls_options: {:insecure => true}, use_nonblock: use_nonblock)
+      end
+    end
+
+    it 'keeps the record when the server is gone' do
+      server = TCPServer.new('127.0.0.1', 0)
+      logger = Fluent::Logger::FluentLogger.new(
+        nil,
+        host: '127.0.0.1',
+        port: server.addr[1],
+        logger: ::Logger.new(StringIO.new),
+        buffer_overflow_handler: ->(pending) { @unsent = pending }
+      )
+      server.accept.close
+      server.close
+      sleep 0.1
+
+      expect(logger.post('tag', {'n' => 1})).to be false
+      expect(logger.last_error).to be_a(Errno::ECONNREFUSED)
+      logger.close
+      expect(MessagePack.unpack(@unsent).last).to eq({'n' => 1})
+    end
+
+    it 'keeps the connection when the server sends data' do
+      server = TCPServer.new('127.0.0.1', 0)
+      logger = Fluent::Logger::FluentLogger.new(
+        nil,
+        host: '127.0.0.1',
+        port: server.addr[1],
+        logger: ::Logger.new(StringIO.new)
+      )
+      sock = server.accept
+      sock.write('x' * 5000)
+      sleep 0.1
+
+      expect(logger.post('tag', {'n' => 1})).to be true
+      expect(MessagePack.unpack(sock.readpartial(1024)).last).to eq({'n' => 1})
+    ensure
+      logger&.close
+      sock&.close
+      server&.close
     end
   end
 

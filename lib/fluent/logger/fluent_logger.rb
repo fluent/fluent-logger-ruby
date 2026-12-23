@@ -320,6 +320,7 @@ module Fluent
       end
 
       def send_data(data)
+        discard_connection if connect? && connection_lost?
         unless connect?
           connect!
         end
@@ -335,11 +336,7 @@ module Fluent
               # The write may have stopped in the middle of a record. Drop the
               # connection so that Fluentd discards the partial record. Close the
               # raw socket, because SSLSocket#close would flush the rest and block.
-              con, @con = @con, nil
-              begin
-                con.to_io.close
-              rescue IOError, SystemCallError
-              end
+              discard_connection
               raise
             end
           end
@@ -357,6 +354,27 @@ module Fluent
         #  end
         #  data = data[n..-1]
         #end
+      end
+
+      # The first write after the server closed the connection can succeed, although
+      # the data is lost. So look for the end of the stream before each write.
+      # Fluentd does not send anything here, other data is ignored.
+      def connection_lost?
+        loop do
+          data = @con.read_nonblock(1024, exception: false)
+          return true if data.nil?
+          return false if data.is_a?(Symbol) # :wait_readable or :wait_writable
+        end
+      rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+        true
+      end
+
+      def discard_connection
+        con, @con = @con, nil
+        begin
+          con.to_io.close
+        rescue IOError, SystemCallError
+        end
       end
 
       def send_data_nonblock(data)

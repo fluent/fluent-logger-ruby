@@ -52,7 +52,10 @@ describe Fluent::Logger::FluentLogger, 'after fork' do
     peer.close
   end
 
+  # Leaves a record in the buffer, as when the reset arrives between the check
+  # of the connection and the write.
   def reset_until_post_fails(peer, id)
+    logger.define_singleton_method(:connection_lost?) { false }
     reset_connection(peer)
     100.times { return unless logger.post('fork', { 'id' => id }) }
     raise 'post kept succeeding after the reset'
@@ -378,6 +381,8 @@ describe Fluent::Logger::FluentLogger, 'with another fork hook' do
       peer.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack('ii'))
       peer.close
     end
+    # As when the reset arrives between the check of the connection and the write.
+    logger.define_singleton_method(:connection_lost?) { false }
     100.times do
       return [logger, port] unless logger.post('app', { 'id' => 'parent' })
     end
