@@ -71,6 +71,9 @@ module Fluent
         break i + 1 if r < RECONNECT_WAIT_INCR_RATE
         r / RECONNECT_WAIT_INCR_RATE
       }
+      # Seconds. A server that rejects this client closes the connection sooner.
+      # Idle timeouts are usually longer.
+      NEW_CONNECTION_AGE = 10
 
       def initialize(tag_prefix = nil, *args)
         super()
@@ -108,6 +111,7 @@ module Fluent
         @owner_pid = Process.pid
         @pending = nil
         @connect_error_history = []
+        @connected_at = 0
         @connection_failed = false
 
         @limit = options[:buffer_limit] || BUFFER_LIMIT
@@ -361,11 +365,13 @@ module Fluent
       # the data is lost. So look for the end of the stream before each write.
       # Fluentd does not send anything here, other data is ignored.
       def connection_lost?
+        new_connection = Process.clock_gettime(Process::CLOCK_MONOTONIC) - @connected_at < NEW_CONNECTION_AGE
         # The limit is for a peer that never stops sending.
         64.times do
           data = @con.read_nonblock(1024, exception: false)
           next if data.is_a?(String)
-          @connection_failed = false
+          raise EOFError, 'the server closed a new connection' if data.nil? && new_connection
+          @connection_failed = false unless new_connection
           return data.nil? # otherwise :wait_readable or :wait_writable
         end
         false
@@ -399,6 +405,7 @@ module Fluent
 
       def connect!
         create_socket!
+        @connected_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         @con.sync = true
         @connect_error_history.clear
         @logged_reconnect_error = false

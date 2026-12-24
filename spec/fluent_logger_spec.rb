@@ -691,7 +691,36 @@ describe Fluent::Logger::FluentLogger do
       server&.close
     end
 
-    it 'does not report an error when the server closes every connection after a record' do
+    [true, false].each do |reset|
+      it "reports the error when the server closes every new connection after a few posts (reset: #{reset})" do
+        server = TCPServer.new('127.0.0.1', 0)
+        logger = Fluent::Logger::FluentLogger.new(
+          nil,
+          host: '127.0.0.1',
+          port: server.addr[1],
+          logger: ::Logger.new(StringIO.new)
+        )
+        failed = 3.times.any? do
+          posts = Array.new(2) { |n| logger.post('tag', {'n' => n}) }
+          next true if posts.include?(false)
+
+          sock = server.accept
+          sock.readpartial(1024)
+          sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack('ii')) if reset
+          sock.close
+          sleep 0.1
+          false
+        end
+
+        expect(failed).to be true
+        expect(logger.last_error).to be_a(StandardError)
+      ensure
+        logger&.close
+        server&.close
+      end
+    end
+
+    it 'does not report an error when the server closes or resets every older connection after a record' do
       server = TCPServer.new('127.0.0.1', 0)
       logger = Fluent::Logger::FluentLogger.new(
         nil,
@@ -703,8 +732,11 @@ describe Fluent::Logger::FluentLogger do
         expect(logger.post('tag', {'n' => n})).to be true
         sock = server.accept
         record = MessagePack.unpack(sock.readpartial(1024)).last
+        sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack('ii')) if n.odd?
         sock.close
         sleep 0.1
+        connected_at = logger.instance_variable_get(:@connected_at)
+        logger.instance_variable_set(:@connected_at, connected_at - Fluent::Logger::FluentLogger::NEW_CONNECTION_AGE)
         record
       end
 
