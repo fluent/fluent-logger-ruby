@@ -71,6 +71,9 @@ module Fluent
         break i + 1 if r < RECONNECT_WAIT_INCR_RATE
         r / RECONNECT_WAIT_INCR_RATE
       }
+      # Seconds. A server that rejects this client closes the connection sooner.
+      # Idle timeouts are usually longer.
+      NEW_CONNECTION_AGE = 10
 
       def initialize(tag_prefix = nil, *args)
         super()
@@ -108,6 +111,8 @@ module Fluent
         @owner_pid = Process.pid
         @pending = nil
         @connect_error_history = []
+        @connected_at = 0
+        @connection_failed = false
 
         @limit = options[:buffer_limit] || BUFFER_LIMIT
         @log_reconnect_error_threshold = options[:log_reconnect_error_threshold] || RECONNECT_WAIT_MAX_COUNT
@@ -320,6 +325,7 @@ module Fluent
       end
 
       def send_data(data)
+        discard_connection if connect? && connection_lost?
         unless connect?
           connect!
         end
@@ -335,11 +341,7 @@ module Fluent
               # The write may have stopped in the middle of a record. Drop the
               # connection so that Fluentd discards the partial record. Close the
               # raw socket, because SSLSocket#close would flush the rest and block.
-              con, @con = @con, nil
-              begin
-                con.to_io.close
-              rescue IOError, SystemCallError
-              end
+              discard_connection
               raise
             end
           end
@@ -359,6 +361,35 @@ module Fluent
         #end
       end
 
+      # The first write after the server closed the connection can succeed, although
+      # the data is lost. So look for the end of the stream before each write.
+      # Fluentd does not send anything here, other data is ignored.
+      def connection_lost?
+        new_connection = Process.clock_gettime(Process::CLOCK_MONOTONIC) - @connected_at < NEW_CONNECTION_AGE
+        # The limit is for a peer that never stops sending.
+        64.times do
+          data = @con.read_nonblock(1024, exception: false)
+          next if data.is_a?(String)
+          raise EOFError, 'the server closed a new connection' if data.nil? && new_connection
+          @connection_failed = false unless new_connection
+          return data.nil? # otherwise :wait_readable or :wait_writable
+        end
+        false
+      rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+        # The new connection failed as well, for example because the server rejects
+        # this client. Fail the post, or every record is lost without an error.
+        raise if @connection_failed
+        @connection_failed = true
+      end
+
+      def discard_connection
+        con, @con = @con, nil
+        begin
+          con.to_io.close
+        rescue IOError, SystemCallError
+        end
+      end
+
       def send_data_nonblock(data)
         written = @con.write_nonblock(data)
         remaining = data.bytesize - written
@@ -374,6 +405,7 @@ module Fluent
 
       def connect!
         create_socket!
+        @connected_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         @con.sync = true
         @connect_error_history.clear
         @logged_reconnect_error = false
@@ -438,6 +470,7 @@ module Fluent
           @pending = nil
           @packer = @factory.packer
           @last_error.clear
+          @connection_failed = false
         end
 
         @owner_pid = pid
